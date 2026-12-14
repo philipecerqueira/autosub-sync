@@ -10,3 +10,5 @@ build/
 *.sqlite3
 .env
 .cache/
+.agents/
+skills-lock.json

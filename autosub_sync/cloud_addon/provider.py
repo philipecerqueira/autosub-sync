@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import os
+import socket
 import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
@@ -16,6 +18,8 @@ ALLOWED_DOWNLOAD_HOST_SUFFIXES = (
     ".opensubtitles.org",
     ".subdl.com",
 )
+MAX_SUBTITLE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap against OOM / zip bombs
+MAX_REDIRECTS = 3
 
 
 @dataclass(frozen=True)
@@ -51,26 +55,58 @@ def _normalize_lang(lang: str) -> str:
     return mapping.get(code, code[:3] if len(code) >= 3 else code)
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    """Return True only for globally routable IPv4/IPv6 addresses (blocks loopback/private/metadata)."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def _ensure_public_host(hostname: str) -> None:
+    """Resolve `hostname` and reject any internal, private, loopback, or link-local IP."""
+    try:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve subtitle host: {hostname}") from exc
+    if not infos:
+        raise ValueError(f"No DNS records for subtitle host: {hostname}")
+    for _, _, _, _, sockaddr in infos:
+        if not _is_public_ip(str(sockaddr[0])):
+            raise ValueError(f"Blocked non-public IP for subtitle host: {hostname}")
+
+
 def is_allowed_subtitle_url(url: str) -> bool:
     """Guard against SSRF by allowing only known subtitle provider hosts over HTTP(S)."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
-    host = parsed.hostname.lower()
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
     return any(
         host == suffix.lstrip(".") or host.endswith(suffix)
         for suffix in ALLOWED_DOWNLOAD_HOST_SUFFIXES
     )
 
 
-def _extract_subtitle_from_zip(raw: bytes) -> bytes:
+def _extract_subtitle_from_zip(raw: bytes, max_bytes: int = MAX_SUBTITLE_BYTES) -> bytes:
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         for info in zf.infolist():
             if info.is_dir():
                 continue
             low = info.filename.lower()
             if low.endswith((".srt", ".vtt", ".ass", ".ssa")):
-                return zf.read(info)
+                if info.file_size > max_bytes:
+                    raise ValueError("Decompressed subtitle exceeds size limit")
+                with zf.open(info) as member:
+                    data = member.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError("Decompressed subtitle exceeds size limit")
+                return data
     raise ValueError("ZIP archive contained no supported subtitle file")
 
 
@@ -78,20 +114,54 @@ async def fetch_subtitle_bytes(
     url: str,
     headers: dict[str, str] | None = None,
     client: httpx.AsyncClient | None = None,
+    *,
+    max_bytes: int = MAX_SUBTITLE_BYTES,
+    check_dns: bool = True,
 ) -> bytes:
-    """Download subtitle bytes from a provider URL, transparently extracting ZIP archives."""
-    if not is_allowed_subtitle_url(url):
-        raise ValueError(f"Blocked untrusted subtitle URL host: {url}")
-
+    """Download subtitle bytes safely with redirect allowlist validation and size caps."""
     own_client = client is None
-    http = client or httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+    http = client or httpx.AsyncClient(timeout=20.0, follow_redirects=False)
+    current_url = url
+    initial_host = (urllib.parse.urlparse(url).hostname or "").lower()
+    req_headers = dict(headers or {})
     try:
-        resp = await http.get(url, headers=headers or {})
-        resp.raise_for_status()
-        raw = resp.content
-        if raw[:2] == b"PK":
-            return _extract_subtitle_from_zip(raw)
-        return raw
+        for _ in range(MAX_REDIRECTS + 1):
+            if not is_allowed_subtitle_url(current_url):
+                raise ValueError(f"Blocked untrusted subtitle URL host: {current_url}")
+            parsed = urllib.parse.urlparse(current_url)
+            host = (parsed.hostname or "").lower()
+            if check_dns:
+                _ensure_public_host(host)
+            # Never leak provider auth headers across hosts after redirects.
+            active_headers = req_headers if host == initial_host else {}
+
+            async with http.stream(
+                "GET",
+                current_url,
+                headers=active_headers,
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError("Redirect response missing Location header")
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    continue
+
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("Subtitle download exceeds size limit")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                if raw[:2] == b"PK":
+                    return _extract_subtitle_from_zip(raw, max_bytes=max_bytes)
+                return raw
+
+        raise ValueError("Too many redirects while fetching subtitle")
     finally:
         if own_client:
             await http.aclose()
@@ -133,19 +203,21 @@ class StremioOpenSubtitlesProvider(SubtitleProvider):
     ) -> list[SubtitleCandidate]:
         extra_parts: list[str] = []
         if video_hash:
-            extra_parts.append(f"videoHash={urllib.parse.quote(video_hash)}")
+            extra_parts.append(f"videoHash={urllib.parse.quote(video_hash[:64], safe='')}")
         if video_size:
             extra_parts.append(f"videoSize={video_size}")
         if filename:
-            extra_parts.append(f"filename={urllib.parse.quote(filename)}")
+            extra_parts.append(f"filename={urllib.parse.quote(filename[:255], safe='')}")
 
+        safe_type = "series" if media_type == "series" else "movie"
+        safe_id = urllib.parse.quote(media_id, safe=":")
         if extra_parts:
-            url = f"{self.base_url}/subtitles/{media_type}/{media_id}/{'&'.join(extra_parts)}.json"
+            url = f"{self.base_url}/subtitles/{safe_type}/{safe_id}/{'&'.join(extra_parts)}.json"
         else:
-            url = f"{self.base_url}/subtitles/{media_type}/{media_id}.json"
+            url = f"{self.base_url}/subtitles/{safe_type}/{safe_id}.json"
 
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
         try:
             resp = await http.get(url)
             if resp.status_code != 200:
@@ -225,7 +297,7 @@ class SubDLProvider(SubtitleProvider):
                 params["languages"] = ",".join(dict.fromkeys(subdl_langs))
 
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
         try:
             resp = await http.get(self.api_url, params=params)
             if resp.status_code != 200:
@@ -298,7 +370,7 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
             "Accept": "application/json",
         }
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
         try:
             resp = await http.get(f"{self.api_url}/subtitles", params=params, headers=headers)
             if resp.status_code != 200:

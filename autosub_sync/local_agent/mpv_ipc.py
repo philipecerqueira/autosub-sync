@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import re
 import socket
 import tempfile
 import threading
@@ -155,9 +156,13 @@ def sync_active_mpv(
         selected_candidate, raw_bytes = asyncio.run(
             _fetch_best_subtitle_for_imdb(imdb_id, media_type, media_title, lang)
         )
-        tmp_dir = Path(tempfile.gettempdir()) / "autosub_sync"
+        tmp_dir = (Path(tempfile.gettempdir()) / "autosub_sync").resolve()
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        active_sub_file = tmp_dir / f"{imdb_id.replace(':', '_')}_{selected_candidate.external_sub_id}.srt"
+        safe_imdb = re.sub(r"[^A-Za-z0-9_-]", "_", imdb_id)[:48]
+        safe_sub = re.sub(r"[^A-Za-z0-9_-]", "_", selected_candidate.external_sub_id)[:64]
+        active_sub_file = (tmp_dir / f"{safe_imdb}_{safe_sub}.srt").resolve()
+        if not active_sub_file.is_relative_to(tmp_dir):
+            raise ValueError("Unsafe temporary subtitle path")
         subs_initial = load_subtitles(raw_bytes)
         save_subtitles(subs_initial, active_sub_file)
         client.command("sub-add", str(active_sub_file), "select")
@@ -211,9 +216,12 @@ def sync_active_mpv(
 
     if abs(result.scale - 1.0) > 1e-4:
         # sub-delay alone cannot fix framerate drift; write a rescaled temp SRT and load it.
-        tmp_dir = Path(tempfile.gettempdir()) / "autosub_sync"
+        tmp_dir = (Path(tempfile.gettempdir()) / "autosub_sync").resolve()
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        scaled_path = tmp_dir / f"{active_sub_file.stem}.synced.srt"
+        safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", active_sub_file.stem)[:80] or "sub"
+        scaled_path = (tmp_dir / f"{safe_stem}.synced.srt").resolve()
+        if not scaled_path.is_relative_to(tmp_dir):
+            raise ValueError("Unsafe temporary subtitle path")
         save_subtitles(apply_timing(subs, result.offset_ms, result.scale), scaled_path)
         client.command("sub-add", str(scaled_path), "select")
         client.set_property("sub-delay", 0.0)
@@ -278,6 +286,13 @@ def start_control_server(
         def do_POST(self) -> None:  # noqa: N802
             if self.path != "/sync":
                 self.send_error(404)
+                return
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+            origin = self.headers.get("Origin")
+            bound_port = self.server.server_address[1]
+            allowed_origins = {f"http://127.0.0.1:{bound_port}", f"http://localhost:{bound_port}"}
+            if sec_fetch_site == "cross-site" or (origin is not None and origin not in allowed_origins):
+                self.send_error(403, "Cross-origin POST blocked")
                 return
             trigger_sync()
             self.send_response(303)

@@ -5,15 +5,19 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
+import re
 import secrets
+import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from autosub_sync.cloud_addon.provider import (
     SubtitleCandidate,
@@ -28,6 +32,13 @@ from autosub_sync.core.srt_processor import (
     load_subtitles,
     serialize_subtitles,
 )
+
+logger = logging.getLogger(__name__)
+
+_IMDB_ID_RE = re.compile(r"^tt\d{5,12}(?::\d{1,4}:\d{1,4})?$")
+_SUB_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_MAX_EXTRA_LEN = 2048
+_MAX_RATE_LIMIT_IPS = 10_000
 
 MANIFEST: dict[str, Any] = {
     "id": "org.autosubsync.stremio",
@@ -49,11 +60,14 @@ class AddonConfig:
     public_url: str | None = None
     signing_secret: str | None = None
     languages: tuple[str, ...] = ("pob", "por", "eng")
+    rate_limit_rpm: int = 60
 
 
 def _parse_extra_path(extra: str | None) -> dict[str, str]:
     if not extra:
         return {}
+    if len(extra) > _MAX_EXTRA_LEN:
+        raise HTTPException(status_code=400, detail="Extra path too long")
     parsed = urllib.parse.parse_qs(extra, keep_blank_values=False)
     return {k: v[0] for k, v in parsed.items() if v}
 
@@ -74,6 +88,7 @@ def create_app(
             for x in os.getenv("SUBTITLE_LANGUAGES", "pob,por,eng").split(",")
             if x.strip()
         ),
+        rate_limit_rpm=int(os.getenv("AUTOSUB_RATE_LIMIT_RPM", "60")),
     )
     active_providers = providers if providers is not None else build_configured_providers()
     signing_key = (
@@ -89,9 +104,34 @@ def create_app(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
-        allow_methods=["*"],
+        allow_methods=["GET", "OPTIONS"],
         allow_headers=["*"],
     )
+
+    rate_buckets: dict[str, deque[float]] = {}
+
+    @app.middleware("http")
+    async def _security_and_rate_limit(request: Request, call_next: Any) -> Any:
+        if cfg.rate_limit_rpm > 0 and request.url.path != "/health":
+            client_ip = request.client.host if request.client else "unknown"
+            now = time.monotonic()
+            if len(rate_buckets) >= _MAX_RATE_LIMIT_IPS and client_ip not in rate_buckets:
+                rate_buckets.clear()
+            bucket = rate_buckets.setdefault(client_ip, deque())
+            cutoff = now - 60.0
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= cfg.rate_limit_rpm:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded"},
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+            bucket.append(now)
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
 
     def _base_url(request: Request) -> str:
         if cfg.public_url:
@@ -107,6 +147,7 @@ def create_app(
     ) -> str:
         url_b64 = base64.urlsafe_b64encode(candidate.url.encode("utf-8")).decode("ascii")
         sig = _sign_download(signing_key, url_b64, offset_ms, scale, fmt)
+        safe_sub_id = re.sub(r"[^A-Za-z0-9_-]", "_", candidate.external_sub_id)[:64]
         qs = urllib.parse.urlencode(
             {
                 "u": url_b64,
@@ -116,7 +157,7 @@ def create_app(
                 "sig": sig,
             }
         )
-        return f"{_base_url(request)}/download/{candidate.provider}_{candidate.external_sub_id}.{fmt}?{qs}"
+        return f"{_base_url(request)}/download/{candidate.provider}_{safe_sub_id}.{fmt}?{qs}"
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -134,6 +175,8 @@ def create_app(
     ) -> dict[str, list[dict[str, Any]]]:
         if media_type not in ("movie", "series"):
             return {"subtitles": []}
+        if not _IMDB_ID_RE.fullmatch(media_id):
+            raise HTTPException(status_code=400, detail="Invalid media_id format")
 
         params = _parse_extra_path(extra)
         video_hash = params.get("videoHash")
@@ -159,6 +202,8 @@ def create_app(
 
         ranked: list[tuple[tuple[float, int], dict[str, Any]]] = []
         for cand in candidates:
+            if not is_allowed_subtitle_url(cand.url):
+                continue
             rel_score = score_release_match(filename, cand.release_name or cand.filename)
             l_rank = lang_rank.get(cand.lang, 99)
             # Route through /download to guarantee UTF-8 decoding (Windows-1252/ISO-8859-1 -> UTF-8).
@@ -199,11 +244,13 @@ def create_app(
     async def download_synced_subtitle(
         sub_key: str,
         fmt: str,
-        u: str = Query(...),
-        offset: float = Query(0.0),
-        scale: float = Query(1.0),
-        sig: str = Query(...),
+        u: str = Query(..., max_length=2048),
+        offset: float = Query(0.0, ge=-600_000.0, le=600_000.0),
+        scale: float = Query(1.0, ge=0.90, le=1.10),
+        sig: str = Query(..., max_length=64),
     ) -> PlainTextResponse:
+        if not _SUB_KEY_RE.fullmatch(sub_key):
+            raise HTTPException(status_code=400, detail="Invalid subtitle key")
         if fmt not in ("srt", "vtt"):
             raise HTTPException(status_code=400, detail="Unsupported subtitle format")
         expected = _sign_download(signing_key, u, offset, scale, fmt)
@@ -224,8 +271,9 @@ def create_app(
             if abs(offset) > 1e-3 or abs(scale - 1.0) > 1e-6:
                 subs = apply_timing(subs, offset_ms=offset, scale=scale)
             output_text = serialize_subtitles(subs, fmt=fmt)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Failed to process subtitle: {exc}") from exc
+        except Exception:
+            logger.warning("Failed to fetch/process subtitle for key=%s", sub_key)
+            raise HTTPException(status_code=502, detail="Failed to process subtitle") from None
 
         media_type = "text/vtt; charset=utf-8" if fmt == "vtt" else "text/plain; charset=utf-8"
         return PlainTextResponse(content=output_text, media_type=media_type)

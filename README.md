@@ -136,7 +136,7 @@ Verifique:
   1. Abra o Stremio → **Addons** → **+ Add Addon**.
   2. Cole `http://127.0.0.1:8000/manifest.json` e clique em **Install**.
 - **Na TV, Celular ou Stremio Web (HTTPS obrigatório):**
-  1. Suba o addon em HTTPS (Cloud Run / Docker abaixo, ou um túnel temporário `cloudflared tunnel --url http://localhost:8000`).
+  1. Publique o container do addon atrás de HTTPS no provedor de sua preferência (veja a seção de Deploy abaixo) ou use um túnel temporário (ex.: `cloudflared tunnel --url http://localhost:8000`).
   2. Informe `ADDON_PUBLIC_URL=https://SEU-DOMINIO` (ou `--public-url`).
   3. Instale `https://SEU-DOMINIO/manifest.json` na sua conta Stremio — a instalação sincroniza automaticamente entre PC, TV e Celular.
 
@@ -165,35 +165,39 @@ Sempre que um par `filme.mkv` + `filme.srt` aparecer na pasta, o watcher gera `f
 
 ---
 
-## 4. Deploy na Nuvem (Cloud Run / Docker / Fly.io / Render)
+## 4. Privacidade e Dados
 
-Como o `cloud_addon` é **stateless** (zero banco de dados) e o `Dockerfile` instala apenas `.[cloud]` (sem PyTorch, ONNX, SciPy ou FFmpeg), a imagem fica leve e roda no free tier de plataformas como **Google Cloud Run** com HTTPS automático:
+O **AutoSub Sync** foi projetado para operar **sem armazenar dados de usuários**:
 
-### Docker local
+- **Zero banco de dados:** não salvamos contas, histórico de reprodução, IPs, preferências pessoais ou arquivos de legenda em disco/banco no servidor.
+- **Processamento 100% em memória temporária:** a busca, o ranqueamento (*Fuzzy Release Matcher*), a conversão UTF-8 e a sincronização acontecem **em tempo real** na memória durante a requisição e são descartados imediatamente ao finalizar.
+- **Sincronia de áudio local:** no modo MPV/CLI, toda análise de áudio (FFmpeg + Silero VAD) roda exclusivamente na sua máquina — nenhum trecho de áudio é enviado para servidores externos.
+
+---
+
+## 5. Deploy em Container (Self-Host / Nuvem)
+
+Como o `cloud_addon` é **stateless** (sem banco de dados) e o `Dockerfile` instala apenas `.[cloud]` (sem PyTorch, ONNX, SciPy ou FFmpeg), você pode hospedá-lo em qualquer ambiente compatível com containers HTTP/HTTPS (PaaS, VPS, Docker próprio ou provedor de nuvem de sua escolha):
 
 ```bash
 docker build -t autosub-sync-addon .
 docker run -p 8000:8000 \
+  -e PORT=8000 \
   -e ADDON_PUBLIC_URL=https://seu-dominio.com \
+  -e AUTOSUB_SIGNING_SECRET=troque-por-uma-chave-aleatoria \
   -e SUBTITLE_LANGUAGES=pob,por,eng \
   autosub-sync-addon
 ```
 
-### Google Cloud Run
-
-```bash
-gcloud run deploy autosub-sync \
-  --source . \
-  --region us-central1 \
-  --allow-unauthenticated \
-  --set-env-vars SUBTITLE_LANGUAGES=pob,por,eng
-```
-
-Depois do primeiro deploy, atualize `ADDON_PUBLIC_URL` com a URL HTTPS gerada pelo Cloud Run e instale `https://<sua-url>.run.app/manifest.json` no Stremio.
+Variáveis de ambiente principais:
+- `PORT`: porta HTTP escutada pelo servidor (padrão `8000`).
+- `ADDON_PUBLIC_URL`: URL pública HTTPS usada nos links de download das legendas.
+- `AUTOSUB_SIGNING_SECRET`: segredo fixo usado para assinar os links `/download/...` (recomendado definir um valor fixo em produção).
+- `SUBTITLE_LANGUAGES`: idiomas preferidos separados por vírgula (padrão `pob,por,eng`).
 
 ---
 
-## 5. Rodar os Testes
+## 6. Rodar os Testes
 
 ```bash
 uv run pytest -v

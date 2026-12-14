@@ -19,6 +19,13 @@ def is_http_source(source: str | Path) -> bool:
     return s.startswith("http://") or s.startswith("https://")
 
 
+def _safe_media_arg(source: str | Path) -> str:
+    """Prevent ffmpeg/ffprobe option injection from filenames starting with '-'."""
+    if is_http_source(source):
+        return str(source)
+    return str(Path(source).resolve())
+
+
 def probe_duration(source: str | Path, timeout: float = 15.0) -> float | None:
     """Return media duration in seconds via ffprobe, or None if unavailable."""
     cmd = [
@@ -29,7 +36,7 @@ def probe_duration(source: str | Path, timeout: float = 15.0) -> float | None:
         "format=duration",
         "-of",
         "json",
-        str(source),
+        _safe_media_arg(source),
     ]
     try:
         proc = subprocess.run(
@@ -99,7 +106,7 @@ def extract_audio_window(
 
     cmd += [
         "-i",
-        str(source),
+        _safe_media_arg(source),
         "-vn",
         "-ac",
         "1",

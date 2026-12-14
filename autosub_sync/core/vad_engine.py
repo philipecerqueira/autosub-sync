@@ -2,33 +2,61 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
 import httpx
 import numpy as np
 
+# Pinned to an immutable commit (snakers4/silero-vad v6.3) with SHA-256 verification.
 SILERO_ONNX_URL = (
-    "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
+    "https://raw.githubusercontent.com/snakers4/silero-vad/"
+    "57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx"
 )
+SILERO_ONNX_SHA256 = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+_MAX_MODEL_BYTES = 20 * 1024 * 1024
 DEFAULT_MODEL_PATH = Path.home() / ".cache" / "autosub-sync" / "silero_vad.onnx"
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def ensure_silero_model(model_path: str | Path | None = None) -> Path:
-    """Return path to local silero_vad.onnx, downloading it once if missing."""
+    """Return path to local silero_vad.onnx, downloading and verifying SHA-256 if missing."""
     env_path = os.getenv("AUTOSUB_VAD_MODEL")
-    target = Path(model_path or env_path or DEFAULT_MODEL_PATH)
+    custom = model_path or env_path
+    target = Path(custom or DEFAULT_MODEL_PATH)
     if target.is_file() and target.stat().st_size > 100_000:
-        return target
+        if custom or _file_sha256(target) == SILERO_ONNX_SHA256:
+            return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(".onnx.part")
-    with httpx.stream("GET", SILERO_ONNX_URL, follow_redirects=True, timeout=60.0) as resp:
-        resp.raise_for_status()
-        with tmp_path.open("wb") as f:
-            for chunk in resp.iter_bytes():
-                f.write(chunk)
-    tmp_path.replace(target)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with httpx.stream("GET", SILERO_ONNX_URL, follow_redirects=False, timeout=60.0) as resp:
+            resp.raise_for_status()
+            with tmp_path.open("wb") as f:
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_MODEL_BYTES:
+                        raise ValueError("Downloaded VAD model exceeds size limit")
+                    hasher.update(chunk)
+                    f.write(chunk)
+        digest = hasher.hexdigest()
+        if digest != SILERO_ONNX_SHA256:
+            raise ValueError(f"Silero VAD SHA-256 mismatch: expected {SILERO_ONNX_SHA256}, got {digest}")
+        tmp_path.replace(target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return target
 
 
