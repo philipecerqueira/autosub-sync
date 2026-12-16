@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import html
+import json
 import logging
 import os
 import re
@@ -53,6 +54,123 @@ SUPPORTED_LANGUAGES: dict[str, str] = {
     "jpn": "日本語 (Japanese)",
     "kor": "한국어 (Korean)",
 }
+
+_BROWSER_TO_SUB_LANG: dict[str, str] = {
+    "pt-pt": "por",
+    "pt": "pob",
+    "es": "spa",
+    "fr": "fre",
+    "de": "ger",
+    "it": "ita",
+    "ja": "jpn",
+    "ko": "kor",
+    "en": "eng",
+}
+
+_UI_STRINGS: dict[str, dict[str, str]] = {
+    "pt": {
+        "title": "AutoSub Sync — Configurar Addon Stremio",
+        "subtitle": (
+            "Escolha até 3 idiomas em ordem de prioridade. Se não houver legenda no 1º idioma, "
+            "o Stremio recebe o próximo na fila, sempre ranqueado por release e em UTF-8."
+        ),
+        "lang1": "1º idioma (prioridade máxima)",
+        "lang2": "2º idioma (fallback opcional)",
+        "lang3": "3º idioma (fallback opcional)",
+        "none": "Nenhum",
+        "install_app": "Instalar no Stremio",
+        "install_web": "Abrir no Stremio Web",
+        "copy": "Copiar URL do Manifest",
+        "copied": "URL copiada!",
+        "copy_prompt": "Copie a URL do manifest:",
+        "cache_note": (
+            "Para mudar a ordem dos idiomas depois, clique em Configure no addon dentro do Stremio "
+            "(ou remova e instale a nova URL, pois o Stremio pode manter a configuração anterior em cache)."
+        ),
+        "privacy_note": "100% stateless — não armazenamos dados pessoais, histórico nem banco de dados.",
+    },
+    "en": {
+        "title": "AutoSub Sync — Configure Stremio Addon",
+        "subtitle": (
+            "Pick up to 3 subtitle languages in priority order. If the 1st language is unavailable, "
+            "Stremio falls back to the next one, ranked by release match and normalized to UTF-8."
+        ),
+        "lang1": "1st language (highest priority)",
+        "lang2": "2nd language (optional fallback)",
+        "lang3": "3rd language (optional fallback)",
+        "none": "None",
+        "install_app": "Install in Stremio",
+        "install_web": "Open in Stremio Web",
+        "copy": "Copy Manifest URL",
+        "copied": "URL copied!",
+        "copy_prompt": "Copy the manifest URL:",
+        "cache_note": (
+            "To change language order later, click Configure on the addon inside Stremio "
+            "(or uninstall and install the new URL, as Stremio may cache the previous config)."
+        ),
+        "privacy_note": "100% stateless — no personal data, watch history, or database stored.",
+    },
+    "es": {
+        "title": "AutoSub Sync — Configurar Addon de Stremio",
+        "subtitle": (
+            "Elige hasta 3 idiomas en orden de prioridad. Si no hay subtítulos en el 1º idioma, "
+            "Stremio pasa al siguiente, siempre ordenados por release y en UTF-8."
+        ),
+        "lang1": "1º idioma (prioridad máxima)",
+        "lang2": "2º idioma (alternativa opcional)",
+        "lang3": "3º idioma (alternativa opcional)",
+        "none": "Ninguno",
+        "install_app": "Instalar en Stremio",
+        "install_web": "Abrir en Stremio Web",
+        "copy": "Copiar URL del Manifest",
+        "copied": "¡URL copiada!",
+        "copy_prompt": "Copia la URL del manifest:",
+        "cache_note": (
+            "Para cambiar el orden de idiomas después, haz clic en Configure en el addon dentro de Stremio "
+            "(o desinstala e instala la nueva URL, ya que Stremio puede guardar en caché la configuración anterior)."
+        ),
+        "privacy_note": "100% stateless — no guardamos datos personales, historial ni base de datos.",
+    },
+}
+
+
+def detect_browser_locale(
+    accept_language: str | None,
+    fallback_langs: tuple[str, ...] = ("pob", "por", "eng"),
+) -> tuple[str, tuple[str, ...]]:
+    """Parse Accept-Language into (ui_lang, default_subtitle_langs)."""
+    if not accept_language:
+        first = fallback_langs[0] if fallback_langs else "eng"
+        ui = "pt" if first in ("pob", "por") else "es" if first == "spa" else "en"
+        return ui, fallback_langs
+
+    weighted: list[tuple[float, int, str]] = []
+    for idx, part in enumerate(accept_language.split(",")):
+        token = part.strip()
+        if not token:
+            continue
+        pieces = [p.strip() for p in token.split(";")]
+        tag = pieces[0].lower().replace("_", "-")
+        q = 1.0
+        for param in pieces[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            weighted.append((q, -idx, tag))
+
+    weighted.sort(reverse=True)
+    for _, _, tag in weighted:
+        primary = tag.split("-", 1)[0]
+        ui = "pt" if primary == "pt" else "es" if primary == "es" else "en"
+        sub_primary = _BROWSER_TO_SUB_LANG.get(tag) or _BROWSER_TO_SUB_LANG.get(primary)
+        if sub_primary:
+            langs = (sub_primary,) if sub_primary == "eng" else (sub_primary, "eng")
+            return ui, langs
+
+    return "en", ("eng",)
 
 MANIFEST: dict[str, Any] = {
     "id": "org.autosubsync.stremio",
@@ -124,17 +242,23 @@ def _build_manifest(languages: tuple[str, ...] | None = None) -> dict[str, Any]:
     return data
 
 
-def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str:
+def _render_configure_html(
+    base_url: str,
+    default_langs: tuple[str, ...],
+    ui_lang: str = "en",
+) -> str:
+    lang_code = ui_lang if ui_lang in _UI_STRINGS else "en"
+    t = _UI_STRINGS[lang_code]
     safe_base = html.escape(base_url.rstrip("/"), quote=True)
     initial = [c for c in default_langs if c in SUPPORTED_LANGUAGES][:MAX_CONFIG_LANGUAGES]
     if not initial:
-        initial = ["pob", "eng"]
+        initial = ["eng"]
 
     def _options(selected: str, *, allow_none: bool) -> str:
         parts: list[str] = []
         if allow_none:
             sel = " selected" if not selected else ""
-            parts.append(f'<option value=""{sel}>Nenhum</option>')
+            parts.append(f'<option value="" data-i18n-none{sel}>{html.escape(t["none"])}</option>')
         for code, label in SUPPORTED_LANGUAGES.items():
             sel = " selected" if code == selected else ""
             parts.append(f'<option value="{code}"{sel}>{html.escape(label)} ({code.upper()})</option>')
@@ -143,27 +267,41 @@ def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str
     sel1 = initial[0]
     sel2 = initial[1] if len(initial) > 1 else ""
     sel3 = initial[2] if len(initial) > 2 else ""
+    i18n_json = json.dumps(_UI_STRINGS, ensure_ascii=False).replace("<", "\\u003c")
+
+    lang_buttons = "".join(
+        f"<button type='button' class='lang-btn' data-ui='{code}' "
+        f"aria-pressed='{'true' if code == lang_code else 'false'}'>{code.upper()}</button>"
+        for code in ("pt", "en", "es")
+    )
 
     return (
-        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{lang_code}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<meta name='color-scheme' content='light dark'>"
-        "<title>AutoSub Sync — Configurar Addon Stremio</title>"
+        f"<title>{html.escape(t['title'])}</title>"
         "<style>"
         ":root{"
-        "--bg:#f8fafc;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#cbd5e1;"
-        "--brand:#6d28d9;--brand-hover:#5b21b6;--brand-text:#ffffff;--code-bg:#f1f5f9;"
+        "--bg:#f2faf5;--card:#ffffff;--text:#071f12;--muted:#3b634a;--border:#b7dec5;"
+        "--brand:#0f8a43;--brand-hover:#0a6e34;--brand-text:#ffffff;--code-bg:#e7f5ec;--code-text:#0a5c2c;"
+        "--glow:0 0 0 transparent;"
         "color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif"
         "}"
         "@media (prefers-color-scheme:dark){:root{"
-        "--bg:#0b1020;--card:#121930;--text:#f1f5f9;--muted:#94a3b8;--border:#263252;"
-        "--brand:#7c3aed;--brand-hover:#8b5cf6;--brand-text:#ffffff;--code-bg:#0f172a"
+        "--bg:#050a07;--card:#0a140e;--text:#e2fbe8;--muted:#7fb08d;--border:#193d27;"
+        "--brand:#00c853;--brand-hover:#18e06b;--brand-text:#03150a;--code-bg:#06110a;--code-text:#4ade80;"
+        "--glow:0 0 20px rgba(0,200,83,.22)"
         "}}"
         "*{box-sizing:border-box}"
         "body{margin:0;min-height:100svh;display:grid;place-items:center;padding:1.25rem;"
         "background:var(--bg);color:var(--text)}"
         "main{width:100%;max-width:30rem;background:var(--card);border:1px solid var(--border);"
         "border-radius:1rem;padding:1.5rem;display:grid;gap:1rem}"
+        ".top{display:flex;justify-content:space-between;align-items:center;gap:.75rem}"
+        ".lang-switch{display:inline-flex;gap:.25rem}"
+        ".lang-btn{padding:.28rem .55rem;border-radius:.45rem;border:1px solid var(--border);"
+        "background:transparent;color:var(--muted);font:600 .78rem ui-monospace,monospace;cursor:pointer}"
+        ".lang-btn[aria-pressed='true']{background:var(--brand);border-color:var(--brand);color:var(--brand-text)}"
         "h1{margin:0;font-size:1.45rem;letter-spacing:-.02em}"
         "p{margin:0;color:var(--muted);line-height:1.5;font-size:.95rem}"
         ".field{display:grid;gap:.35rem}"
@@ -174,33 +312,35 @@ def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str
         ".btn{display:inline-flex;justify-content:center;align-items:center;padding:.8rem 1rem;"
         "border-radius:.65rem;font:600 .98rem system-ui,sans-serif;text-decoration:none;cursor:pointer;"
         "border:1px solid transparent}"
-        ".btn-primary{background:var(--brand);color:var(--brand-text)}"
+        ".btn-primary{background:var(--brand);color:var(--brand-text);box-shadow:var(--glow)}"
         ".btn-primary:hover{background:var(--brand-hover)}"
         ".btn-secondary{background:transparent;color:var(--text);border-color:var(--border)}"
+        ".btn-secondary:hover{border-color:var(--brand)}"
         ".url-box{background:var(--code-bg);border:1px solid var(--border);border-radius:.6rem;"
-        "padding:.65rem .75rem;font:500 .8rem ui-monospace,monospace;word-break:break-all;color:var(--text)}"
+        "padding:.65rem .75rem;font:500 .8rem ui-monospace,monospace;word-break:break-all;color:var(--code-text)}"
         ".note{font-size:.82rem;color:var(--muted);text-align:center;margin-top:.25rem}"
         "</style></head><body>"
-        f"<main data-base='{safe_base}'>"
-        "<div><h1>AutoSub Sync</h1>"
-        "<p>Escolha até 3 idiomas em ordem de prioridade. Se não houver legenda no 1º idioma, o Stremio recebe o próximo na fila, sempre ranqueado por release e em UTF-8.</p></div>"
-        "<div class='field'><label for='lang1'>1º idioma (prioridade máxima)</label>"
+        f"<main data-base='{safe_base}' data-ui='{lang_code}'>"
+        f"<div class='top'><h1>AutoSub Sync</h1><div class='lang-switch' role='group' aria-label='Interface language'>{lang_buttons}</div></div>"
+        f"<p id='i18n-subtitle'>{html.escape(t['subtitle'])}</p>"
+        f"<div class='field'><label id='i18n-lang1' for='lang1'>{html.escape(t['lang1'])}</label>"
         f"<select id='lang1'>{_options(sel1, allow_none=False)}</select></div>"
-        "<div class='field'><label for='lang2'>2º idioma (fallback opcional)</label>"
+        f"<div class='field'><label id='i18n-lang2' for='lang2'>{html.escape(t['lang2'])}</label>"
         f"<select id='lang2'>{_options(sel2, allow_none=True)}</select></div>"
-        "<div class='field'><label for='lang3'>3º idioma (fallback opcional)</label>"
+        f"<div class='field'><label id='i18n-lang3' for='lang3'>{html.escape(t['lang3'])}</label>"
         f"<select id='lang3'>{_options(sel3, allow_none=True)}</select></div>"
         "<div class='actions'>"
-        "<a id='install-app' class='btn btn-primary' href='#'>Instalar no Stremio</a>"
-        "<a id='install-web' class='btn btn-secondary' href='#' target='_blank' rel='noopener'>Abrir no Stremio Web</a>"
-        "<button id='copy-btn' class='btn btn-secondary' type='button'>Copiar URL do Manifest</button>"
+        f"<a id='install-app' class='btn btn-primary' href='#'>{html.escape(t['install_app'])}</a>"
+        f"<a id='install-web' class='btn btn-secondary' href='#' target='_blank' rel='noopener'>{html.escape(t['install_web'])}</a>"
+        f"<button id='copy-btn' class='btn btn-secondary' type='button'>{html.escape(t['copy'])}</button>"
         "</div>"
         "<div id='manifest-url' class='url-box' aria-live='polite'></div>"
-        "<p class='note'>Para mudar a ordem dos idiomas depois, clique em <strong>Configure</strong> no addon dentro do Stremio (ou remova e instale a nova URL, pois o Stremio pode manter a configuração anterior em cache).</p>"
-        "<p class='note'>100% stateless — não armazenamos dados pessoais, histórico nem banco de dados.</p>"
+        f"<p id='i18n-cache' class='note'>{html.escape(t['cache_note'])}</p>"
+        f"<p id='i18n-privacy' class='note'>{html.escape(t['privacy_note'])}</p>"
         "</main>"
         "<script>"
         "(()=>{"
+        f"const I18N={i18n_json};"
         "const main=document.querySelector('main');"
         "const base=(main.dataset.base||window.location.origin).replace(/\\/+$/,'');"
         "const selects=['lang1','lang2','lang3'].map(id=>document.getElementById(id));"
@@ -208,7 +348,27 @@ def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str
         "const webLink=document.getElementById('install-web');"
         "const copyBtn=document.getElementById('copy-btn');"
         "const urlBox=document.getElementById('manifest-url');"
+        "const langBtns=[...document.querySelectorAll('.lang-btn')];"
+        "let ui=main.dataset.ui||'en';"
         "let currentUrl='';"
+        "function applyUi(code){"
+        "if(!I18N[code])return;"
+        "ui=code;"
+        "const s=I18N[code];"
+        "document.documentElement.lang=code;"
+        "document.title=s.title;"
+        "document.getElementById('i18n-subtitle').textContent=s.subtitle;"
+        "document.getElementById('i18n-lang1').textContent=s.lang1;"
+        "document.getElementById('i18n-lang2').textContent=s.lang2;"
+        "document.getElementById('i18n-lang3').textContent=s.lang3;"
+        "document.querySelectorAll('option[data-i18n-none]').forEach(o=>o.textContent=s.none);"
+        "appLink.textContent=s.install_app;"
+        "webLink.textContent=s.install_web;"
+        "copyBtn.textContent=s.copy;"
+        "document.getElementById('i18n-cache').textContent=s.cache_note;"
+        "document.getElementById('i18n-privacy').textContent=s.privacy_note;"
+        "langBtns.forEach(b=>b.setAttribute('aria-pressed',b.dataset.ui===code?'true':'false'));"
+        "}"
         "function update(){"
         "const chosen=[];"
         "for(const s of selects){if(s.value&&!chosen.includes(s.value))chosen.push(s.value);}"
@@ -219,11 +379,13 @@ def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str
         "webLink.href='https://web.stremio.com/#/addons?addon='+encodeURIComponent(currentUrl);"
         "urlBox.textContent=currentUrl;"
         "}"
+        "langBtns.forEach(b=>b.addEventListener('click',()=>applyUi(b.dataset.ui)));"
         "selects.forEach(s=>s.addEventListener('change',update));"
         "copyBtn.addEventListener('click',async()=>{"
-        "try{await navigator.clipboard.writeText(currentUrl);copyBtn.textContent='URL copiada!';"
-        "setTimeout(()=>copyBtn.textContent='Copiar URL do Manifest',1800);}"
-        "catch{window.prompt('Copie a URL do manifest:',currentUrl);}"
+        "const s=I18N[ui]||I18N.en;"
+        "try{await navigator.clipboard.writeText(currentUrl);copyBtn.textContent=s.copied;"
+        "setTimeout(()=>copyBtn.textContent=(I18N[ui]||I18N.en).copy,1800);}"
+        "catch{window.prompt(s.copy_prompt,currentUrl);}"
         "});"
         "update();"
         "})();"
@@ -293,8 +455,12 @@ def create_app(
         return str(request.base_url).rstrip("/")
 
     def _configure_response(request: Request, langs: tuple[str, ...] | None = None) -> HTMLResponse:
+        ui_lang, detected_langs = detect_browser_locale(
+            request.headers.get("accept-language"),
+            fallback_langs=cfg.languages,
+        )
         # Use configured public URL when set; otherwise let the browser use window.location.origin.
-        page = _render_configure_html(cfg.public_url or "", langs or cfg.languages)
+        page = _render_configure_html(cfg.public_url or "", langs or detected_langs, ui_lang=ui_lang)
         return HTMLResponse(
             content=page,
             headers={
@@ -303,6 +469,7 @@ def create_app(
                     "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
                 ),
                 "Referrer-Policy": "no-referrer",
+                "Vary": "Accept-Language",
             },
         )
 

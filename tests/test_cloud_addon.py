@@ -140,3 +140,32 @@ def test_configure_page_language_priority_fallback_and_validation() -> None:
     assert client.get("/pob,eng,spa,fre/manifest.json").status_code == 400
     assert client.get("/xyz/manifest.json").status_code == 400
     assert client.get("/%3Cscript%3E/configure").status_code == 400
+
+
+def test_browser_accept_language_sets_ui_i18n_and_default_priority() -> None:
+    client = _make_client()
+
+    # Spanish browser -> ES UI + spa (1st) / eng (2nd)
+    es = client.get("/", headers={"Accept-Language": "es-MX,es;q=0.9,en;q=0.8"})
+    assert es.status_code == 200
+    assert "<html lang='es'>" in es.text
+    assert "Instalar en Stremio" in es.text
+    assert '<option value="spa" selected>' in es.text
+    assert "Accept-Language" in es.headers.get("vary", "")
+
+    # European Portuguese browser -> PT UI + por (1st) / eng (2nd)
+    pt_pt = client.get("/", headers={"Accept-Language": "pt-PT,pt;q=0.9"})
+    assert "<html lang='pt'>" in pt_pt.text
+    assert '<option value="por" selected>' in pt_pt.text
+
+    # French browser -> EN UI fallback + fre (1st) / eng (2nd)
+    fr = client.get("/", headers={"Accept-Language": "fr-FR,fr;q=0.9"})
+    assert "<html lang='en'>" in fr.text
+    assert "Install in Stremio" in fr.text
+    assert '<option value="fre" selected>' in fr.text
+
+    # Explicit /{langs}/configure keeps URL languages while adapting UI language
+    explicit = client.get("/pob,jpn/configure", headers={"Accept-Language": "es-ES,es;q=0.9"})
+    assert "<html lang='es'>" in explicit.text
+    assert '<option value="pob" selected>' in explicit.text
+    assert '<option value="jpn" selected>' in explicit.text
