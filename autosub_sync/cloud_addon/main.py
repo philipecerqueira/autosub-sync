@@ -28,7 +28,11 @@ from autosub_sync.cloud_addon.provider import (
     fetch_subtitle_bytes,
     is_allowed_subtitle_url,
 )
-from autosub_sync.cloud_addon.release_matcher import score_release_match
+from autosub_sync.cloud_addon.release_matcher import (
+    is_cam_release,
+    is_trailer_release,
+    score_release_match,
+)
 from autosub_sync.core.srt_processor import (
     apply_timing,
     load_subtitles,
@@ -42,6 +46,7 @@ _SUB_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_EXTRA_LEN = 2048
 _MAX_RATE_LIMIT_IPS = 10_000
 MAX_CONFIG_LANGUAGES = 3
+MAX_SUBTITLES_PER_LANGUAGE = 3
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "pob": "Português (Brasil)",
@@ -174,11 +179,11 @@ def detect_browser_locale(
 
 MANIFEST: dict[str, Any] = {
     "id": "org.autosubsync.stremio",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "name": "AutoSub Sync",
     "description": (
-        "Stateless Stremio subtitle addon with language priority, fuzzy release matching, "
-        "and UTF-8 normalization (paired with local VAD + FFT live sync for MPV)."
+        "Smart Stremio subtitle selector: picks the top 3 release/hash-matched subtitles per "
+        "language in UTF-8, filtering out CAM/Trailer junk (live audio sync runs via local MPV agent)."
     ),
     "resources": ["subtitles"],
     "types": ["movie", "series"],
@@ -539,20 +544,32 @@ def create_app(
             return {"subtitles": []}
 
         lang_rank = {lang: i for i, lang in enumerate(active_langs)}
+        video_is_cam = is_cam_release(filename)
 
-        ranked: list[tuple[tuple[int, float], dict[str, Any]]] = []
+        by_lang: dict[str, list[tuple[tuple[int, float], dict[str, Any]]]] = {
+            lang: [] for lang in active_langs
+        }
         for cand in candidates:
-            if not is_allowed_subtitle_url(cand.url):
+            if not is_allowed_subtitle_url(cand.url) or cand.lang not in lang_rank:
                 continue
-            if cand.lang not in lang_rank:
+            cand_label = cand.release_name or cand.filename
+            if is_trailer_release(cand_label, cand.release_other):
                 continue
-            rel_score = score_release_match(filename, cand.release_name or cand.filename)
-            l_rank = lang_rank[cand.lang]
+
+            cand_is_cam = is_cam_release(cand_label, cand.release_format)
+            cam_penalty = 1 if (cand_is_cam and not video_is_cam) else 0
+            rel_score = score_release_match(
+                filename,
+                cand_label,
+                release_group=cand.release_group,
+                release_format=cand.release_format,
+                hash_matched=cand.hash_matched,
+            )
             # Route through /download to guarantee UTF-8 decoding (Windows-1252/ISO-8859-1 -> UTF-8).
             sub_url = _build_download_url(request, cand)
-            ranked.append(
+            by_lang[cand.lang].append(
                 (
-                    (l_rank, -rel_score),
+                    (cam_penalty, -rel_score),
                     {
                         "id": f"match-{cand.provider}-{cand.external_sub_id}",
                         "url": sub_url,
@@ -561,8 +578,18 @@ def create_app(
                 )
             )
 
-        ranked.sort(key=lambda item: item[0])
-        return {"subtitles": [entry for _, entry in ranked[:25]]}
+        selected: list[dict[str, Any]] = []
+        for lang in active_langs:
+            entries = by_lang[lang]
+            if not entries:
+                continue
+            # Drop CAM/TS/TC subtitles whenever at least one clean release exists for this language.
+            clean_entries = [item for item in entries if item[0][0] == 0]
+            pool = clean_entries if clean_entries else entries
+            pool.sort(key=lambda item: item[0])
+            selected.extend(entry for _, entry in pool[:MAX_SUBTITLES_PER_LANGUAGE])
+
+        return {"subtitles": selected}
 
     # Stremio calls both routes depending on whether videoHash/filename extras are available.
     @app.get("/subtitles/{media_type}/{media_id}.json")

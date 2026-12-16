@@ -30,6 +30,10 @@ class SubtitleCandidate:
     lang: str
     filename: str = ""
     release_name: str = ""
+    release_group: str = ""
+    release_format: str = ""
+    release_other: str = ""
+    hash_matched: bool = False
     headers: dict[str, str] = field(default_factory=dict)
 
 
@@ -247,6 +251,10 @@ class StremioOpenSubtitlesProvider(SubtitleProvider):
                     lang=lang,
                     filename=item.get("subtitleFileName") or "",
                     release_name=item.get("movieReleaseName") or item.get("subtitleFileName") or "",
+                    release_group=str(item.get("releaseGroup") or ""),
+                    release_format=str(item.get("releaseFormat") or ""),
+                    release_other=str(item.get("releaseOther") or ""),
+                    hash_matched=(str(item.get("m") or "").lower() == "h"),
                 )
             )
         return candidates

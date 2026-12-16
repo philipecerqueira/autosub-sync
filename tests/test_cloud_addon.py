@@ -65,21 +65,24 @@ def test_manifest_and_cors_headers() -> None:
 def test_subtitles_ranking_utf8_download_and_signature_guard() -> None:
     client = _make_client()
 
-    # 1. Route WITHOUT extra works cleanly
+    # 1. Route WITHOUT extra drops HDCAM (202) because clean pob (101) exists -> 2 clean subs
     resp_plain = client.get("/subtitles/movie/tt0133093.json")
     assert resp_plain.status_code == 200
-    assert len(resp_plain.json()["subtitles"]) == 3
+    assert [s["id"] for s in resp_plain.json()["subtitles"]] == [
+        "match-stremio_opensubtitles-101",
+        "match-stremio_opensubtitles-303",
+    ]
 
-    # 2. Route WITH extra ranks pob (priority 1) ahead of eng (priority 2),
-    #    and within pob ranks matching WEB-DL-YTS ahead of HDCAM.
+    # 2. Route WITH extra ranks pob (priority 1, WEB-DL-YTS) ahead of eng (priority 2), excluding HDCAM
     resp_extra = client.get(
         "/subtitles/movie/tt0133093/videoHash=abcdef1234567890&filename=Movie.2024.1080p.WEB-DL-YTS.mkv.json"
     )
     assert resp_extra.status_code == 200
     subs = resp_extra.json()["subtitles"]
-    assert subs[0]["id"] == "match-stremio_opensubtitles-101"
-    assert subs[1]["id"] == "match-stremio_opensubtitles-202"
-    assert subs[2]["id"] == "match-stremio_opensubtitles-303"
+    assert [s["id"] for s in subs] == [
+        "match-stremio_opensubtitles-101",
+        "match-stremio_opensubtitles-303",
+    ]
 
     # 3. Downloading converts CP1252 -> UTF-8 in memory
     sample_cp1252 = (
@@ -128,13 +131,12 @@ def test_configure_page_language_priority_fallback_and_validation() -> None:
     assert ids == [
         "match-stremio_opensubtitles-303",
         "match-stremio_opensubtitles-101",
-        "match-stremio_opensubtitles-202",
     ]
 
-    # Fallback: spa has no results -> falls back to 2nd priority (pob) and excludes unselected eng
+    # Fallback: spa has no results -> falls back to 2nd priority (pob, clean only) and excludes eng
     fallback = client.get("/spa,pob/subtitles/movie/tt0133093.json")
     assert fallback.status_code == 200
-    assert [s["lang"] for s in fallback.json()["subtitles"]] == ["pob", "pob"]
+    assert [s["lang"] for s in fallback.json()["subtitles"]] == ["pob"]
 
     # Validation: >3 languages or unknown/malicious codes are rejected with 400
     assert client.get("/pob,eng,spa,fre/manifest.json").status_code == 400
@@ -169,3 +171,57 @@ def test_browser_accept_language_sets_ui_i18n_and_default_priority() -> None:
     assert "<html lang='es'>" in explicit.text
     assert '<option value="pob" selected>' in explicit.text
     assert '<option value="jpn" selected>' in explicit.text
+
+
+def test_junk_filtering_hash_priority_and_top3_cap() -> None:
+    class _NoisyProvider(SubtitleProvider):
+        name = "stremio_opensubtitles"
+
+        async def search(self, media_type, media_id, **kwargs):
+            return [
+                SubtitleCandidate(
+                    provider=self.name,
+                    external_sub_id="trailer",
+                    url="https://subs5.strem.io/file/t",
+                    lang="pob",
+                    release_name="Movie Official Teaser Trailer",
+                    release_other="Trailer",
+                ),
+                SubtitleCandidate(
+                    provider=self.name,
+                    external_sub_id="cam",
+                    url="https://subs5.strem.io/file/c",
+                    lang="pob",
+                    release_name="Movie.2024.CAM.XVID",
+                    release_format="Cam",
+                ),
+                *[
+                    SubtitleCandidate(
+                        provider=self.name,
+                        external_sub_id=f"clean-{i}",
+                        url=f"https://subs5.strem.io/file/{i}",
+                        lang="pob",
+                        release_name=f"Movie.2024.1080p.BluRay.x264-GRP{i}",
+                    )
+                    for i in range(5)
+                ],
+                SubtitleCandidate(
+                    provider=self.name,
+                    external_sub_id="hash-hit",
+                    url="https://subs5.strem.io/file/hash",
+                    lang="pob",
+                    release_name="Movie.2024.720p.WEBRip",
+                    hash_matched=True,
+                ),
+            ]
+
+    cfg = AddonConfig(public_url="http://testserver", signing_secret="s", languages=("pob",))
+    client = TestClient(create_app(config=cfg, providers=[_NoisyProvider()]))
+    resp = client.get("/subtitles/movie/tt0133093/filename=Movie.2024.1080p.BluRay.x264-GRP1.mkv.json")
+    assert resp.status_code == 200
+    ids = [s["id"] for s in resp.json()["subtitles"]]
+    assert len(ids) == 3
+    assert ids[0] == "match-stremio_opensubtitles-hash-hit"
+    assert ids[1] == "match-stremio_opensubtitles-clean-1"
+    assert "match-stremio_opensubtitles-trailer" not in ids
+    assert "match-stremio_opensubtitles-cam" not in ids
