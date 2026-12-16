@@ -8,6 +8,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -22,11 +23,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from autosub_sync.cloud_addon.provider import (
+    OpenSubtitlesRestProvider,
     SubtitleCandidate,
     SubtitleProvider,
     build_configured_providers,
     fetch_subtitle_bytes,
     is_allowed_subtitle_url,
+    parse_opensubtitles_file_id,
 )
 from autosub_sync.cloud_addon.release_matcher import (
     is_cam_release,
@@ -410,6 +413,10 @@ def create_app(
         rate_limit_rpm=int(os.getenv("AUTOSUB_RATE_LIMIT_RPM", "60")),
     )
     active_providers = providers if providers is not None else build_configured_providers()
+    os_rest_provider = next(
+        (p for p in active_providers if isinstance(p, OpenSubtitlesRestProvider)),
+        None,
+    )
     signing_key = (
         cfg.signing_secret
         or os.getenv("AUTOSUB_SIGNING_SECRET")
@@ -550,7 +557,8 @@ def create_app(
             lang: [] for lang in active_langs
         }
         for cand in candidates:
-            if not is_allowed_subtitle_url(cand.url) or cand.lang not in lang_rank:
+            is_os_file = parse_opensubtitles_file_id(cand.url) is not None
+            if (not is_os_file and not is_allowed_subtitle_url(cand.url)) or cand.lang not in lang_rank:
                 continue
             cand_label = cand.release_name or cand.filename
             if is_trailer_release(cand_label, cand.release_other):
@@ -565,11 +573,12 @@ def create_app(
                 release_format=cand.release_format,
                 hash_matched=cand.hash_matched,
             )
+            pop_bonus = min(5.0, math.log10(cand.download_count + 1)) if cand.download_count > 0 else 0.0
             # Route through /download to guarantee UTF-8 decoding (Windows-1252/ISO-8859-1 -> UTF-8).
             sub_url = _build_download_url(request, cand)
             by_lang[cand.lang].append(
                 (
-                    (cam_penalty, -rel_score),
+                    (cam_penalty, -(rel_score + pop_bonus)),
                     {
                         "id": f"match-{cand.provider}-{cand.external_sub_id}",
                         "url": sub_url,
@@ -631,11 +640,17 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Malformed subtitle URL") from exc
 
-        if not is_allowed_subtitle_url(source_url):
+        os_file_id = parse_opensubtitles_file_id(source_url)
+        if os_file_id is None and not is_allowed_subtitle_url(source_url):
             raise HTTPException(status_code=403, detail="Subtitle host not allowed")
 
         try:
-            raw_bytes = await fetch_subtitle_bytes(source_url)
+            target_url = source_url
+            if os_file_id is not None:
+                if os_rest_provider is None:
+                    raise ValueError("OpenSubtitles provider not configured")
+                target_url = await os_rest_provider.resolve_download_url(os_file_id)
+            raw_bytes = await fetch_subtitle_bytes(target_url)
             subs = load_subtitles(raw_bytes)
             if abs(offset) > 1e-3 or abs(scale - 1.0) > 1e-6:
                 subs = apply_timing(subs, offset_ms=offset, scale=scale)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import ipaddress
 import os
+import re
 import socket
+import time
 import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
@@ -20,6 +22,18 @@ ALLOWED_DOWNLOAD_HOST_SUFFIXES = (
 )
 MAX_SUBTITLE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap against OOM / zip bombs
 MAX_REDIRECTS = 3
+_OS_FILE_RE = re.compile(r"^osfile://(\d{1,12})$")
+_OPENSUBTITLES_LANG_MAP = {
+    "pob": "pt-br",
+    "por": "pt-pt",
+    "eng": "en",
+    "spa": "es",
+    "fre": "fr",
+    "ger": "de",
+    "ita": "it",
+    "jpn": "ja",
+    "kor": "ko",
+}
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,7 @@ class SubtitleCandidate:
     release_format: str = ""
     release_other: str = ""
     hash_matched: bool = False
+    download_count: int = 0
     headers: dict[str, str] = field(default_factory=dict)
 
 
@@ -43,6 +58,7 @@ def _normalize_lang(lang: str) -> str:
     mapping = {
         "pt-br": "pob",
         "pt_br": "pob",
+        "pt-pt": "por",
         "pb": "pob",
         "br": "pob",
         "brazilian": "pob",
@@ -81,6 +97,12 @@ def _ensure_public_host(hostname: str) -> None:
     for _, _, _, _, sockaddr in infos:
         if not _is_public_ip(str(sockaddr[0])):
             raise ValueError(f"Blocked non-public IP for subtitle host: {hostname}")
+
+
+def parse_opensubtitles_file_id(url: str) -> int | None:
+    """Return numeric file_id if `url` is an internal `osfile://<id>` reference."""
+    m = _OS_FILE_RE.fullmatch(url)
+    return int(m.group(1)) if m else None
 
 
 def is_allowed_subtitle_url(url: str) -> bool:
@@ -342,9 +364,55 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
 
     name = "opensubtitles"
     api_url = "https://api.opensubtitles.com/api/v1"
+    _CACHE_TTL_SEC = 900.0
+    _MAX_CACHE_ENTRIES = 256
 
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
+        self._link_cache: dict[int, tuple[float, str]] = {}
+
+    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
+        headers = {
+            "Api-Key": self.api_key,
+            "User-Agent": "AutoSubSync v0.2.0",
+            "Accept": "application/json",
+        }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    async def resolve_download_url(
+        self,
+        file_id: int,
+        client: httpx.AsyncClient | None = None,
+    ) -> str:
+        """Exchange an OpenSubtitles file_id for a temporary download link (cached 15m in RAM)."""
+        now = time.monotonic()
+        cached = self._link_cache.get(file_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        own_client = client is None
+        http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
+        try:
+            resp = await http.post(
+                f"{self.api_url}/download",
+                json={"file_id": file_id},
+                headers=self._headers(json_body=True),
+            )
+            resp.raise_for_status()
+            link = str(resp.json().get("link") or "")
+        finally:
+            if own_client:
+                await http.aclose()
+
+        if not is_allowed_subtitle_url(link):
+            raise ValueError("OpenSubtitles returned an untrusted download link")
+
+        if len(self._link_cache) >= self._MAX_CACHE_ENTRIES:
+            self._link_cache.clear()
+        self._link_cache[file_id] = (now + self._CACHE_TTL_SEC, link)
+        return link
 
     async def search(
         self,
@@ -359,28 +427,34 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
     ) -> list[SubtitleCandidate]:
         parts = media_id.split(":")
         imdb_digits = parts[0].lstrip("tt")
-        params: dict[str, str] = {"imdb_id": imdb_digits}
-        if len(parts) >= 3:
-            params["season_number"] = parts[1]
-            params["episode_number"] = parts[2]
+        raw_params: dict[str, str] = {"order_by": "download_count"}
+        if media_type == "series" and len(parts) >= 3:
+            raw_params["parent_imdb_id"] = imdb_digits
+            raw_params["season_number"] = parts[1]
+            raw_params["episode_number"] = parts[2]
+        else:
+            raw_params["imdb_id"] = imdb_digits
         if video_hash:
-            params["moviehash"] = video_hash
+            raw_params["moviehash"] = video_hash
         if languages:
-            os_langs = []
-            for lang in languages:
-                norm = _normalize_lang(lang)
-                os_langs.append("pt-br" if norm == "pob" else norm[:2])
-            params["languages"] = ",".join(dict.fromkeys(os_langs))
+            os_langs = sorted(
+                {
+                    _OPENSUBTITLES_LANG_MAP.get(_normalize_lang(lang), _normalize_lang(lang)[:2])
+                    for lang in languages
+                }
+            )
+            raw_params["languages"] = ",".join(os_langs)
 
-        headers = {
-            "Api-Key": self.api_key,
-            "User-Agent": "AutoSubSync v0.1.0",
-            "Accept": "application/json",
-        }
+        # OpenSubtitles v1 returns HTTP 301 unless query parameters are alphabetically sorted.
+        params = dict(sorted(raw_params.items()))
         own_client = client is None
         http = client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
         try:
-            resp = await http.get(f"{self.api_url}/subtitles", params=params, headers=headers)
+            resp = await http.get(
+                f"{self.api_url}/subtitles",
+                params=params,
+                headers=self._headers(),
+            )
             if resp.status_code != 200:
                 return []
             payload = resp.json()
@@ -390,8 +464,6 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
             if own_client:
                 await http.aclose()
 
-        # shortcut: OpenSubtitles v1 requires a separate POST /download per file_id (quota-limited);
-        # expose download endpoint URL or skip items without direct file links.
         candidates: list[SubtitleCandidate] = []
         for item in payload.get("data", []):
             attrs = item.get("attributes", {})
@@ -399,20 +471,18 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
             if not files:
                 continue
             file_id = str(files[0].get("file_id") or "")
-            if not file_id:
-                continue
-            direct_url = attrs.get("url") or ""
-            if not direct_url:
+            if not file_id.isdigit():
                 continue
             candidates.append(
                 SubtitleCandidate(
                     provider=self.name,
                     external_sub_id=file_id,
-                    url=direct_url,
+                    url=f"osfile://{file_id}",
                     lang=_normalize_lang(attrs.get("language", "und")),
                     filename=files[0].get("file_name") or "",
                     release_name=attrs.get("release") or files[0].get("file_name") or "",
-                    headers=headers,
+                    hash_matched=bool(attrs.get("moviehash_match")),
+                    download_count=int(attrs.get("download_count") or 0),
                 )
             )
         return candidates
@@ -420,9 +490,14 @@ class OpenSubtitlesRestProvider(SubtitleProvider):
 
 def build_configured_providers() -> list[SubtitleProvider]:
     """Instantiate providers according to environment variables."""
+    default_order = (
+        "opensubtitles,stremio_opensubtitles"
+        if os.getenv("OPENSUBTITLES_API_KEY")
+        else "stremio_opensubtitles"
+    )
     names = [
         p.strip().lower()
-        for p in os.getenv("SUBTITLE_PROVIDERS", "stremio_opensubtitles").split(",")
+        for p in os.getenv("SUBTITLE_PROVIDERS", default_order).split(",")
         if p.strip()
     ]
     providers: list[SubtitleProvider] = []

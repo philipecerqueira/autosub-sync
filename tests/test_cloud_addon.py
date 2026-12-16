@@ -225,3 +225,61 @@ def test_junk_filtering_hash_priority_and_top3_cap() -> None:
     assert ids[1] == "match-stremio_opensubtitles-clean-1"
     assert "match-stremio_opensubtitles-trailer" not in ids
     assert "match-stremio_opensubtitles-cam" not in ids
+
+
+def test_opensubtitles_v1_lazy_download_and_link_cache() -> None:
+    import asyncio
+    import httpx
+    from autosub_sync.cloud_addon.provider import OpenSubtitlesRestProvider
+
+    post_calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/download"):
+            post_calls["count"] += 1
+            return httpx.Response(
+                200,
+                json={"link": "https://www.opensubtitles.com/download/temp/921136.srt"},
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        provider = OpenSubtitlesRestProvider("test-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            link1 = await provider.resolve_download_url(921136, client=client)
+            link2 = await provider.resolve_download_url(921136, client=client)
+        assert link1 == "https://www.opensubtitles.com/download/temp/921136.srt"
+        assert link2 == link1
+        assert post_calls["count"] == 1
+
+    asyncio.run(_run())
+
+    # End-to-end signed osfile:// download in FastAPI
+    provider = OpenSubtitlesRestProvider("test-key")
+    provider._link_cache[921136] = (9e18, "https://www.opensubtitles.com/download/temp/921136.srt")
+    provider.search = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            SubtitleCandidate(
+                provider="opensubtitles",
+                external_sub_id="921136",
+                url="osfile://921136",
+                lang="pob",
+                release_name="Avengers.2015.1080p.BluRay.x264-SPARKS",
+                download_count=27870,
+            )
+        ]
+    )
+    cfg = AddonConfig(public_url="http://testserver", signing_secret="s", languages=("pob",))
+    client = TestClient(create_app(config=cfg, providers=[provider]))
+    subs = client.get("/subtitles/movie/tt2395427/filename=Avengers.2015.1080p.BluRay.mkv.json").json()[
+        "subtitles"
+    ]
+    assert subs[0]["id"] == "match-opensubtitles-921136"
+    dl_path = subs[0]["url"].replace("http://testserver", "")
+    with patch(
+        "autosub_sync.cloud_addon.main.fetch_subtitle_bytes",
+        new=AsyncMock(return_value=b"1\n00:00:01,000 --> 00:00:03,000\nOi!\n"),
+    ):
+        resp = client.get(dl_path)
+    assert resp.status_code == 200
+    assert "Oi!" in resp.text
