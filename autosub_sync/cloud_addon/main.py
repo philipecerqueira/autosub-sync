@@ -196,6 +196,7 @@ def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str
         "<button id='copy-btn' class='btn btn-secondary' type='button'>Copiar URL do Manifest</button>"
         "</div>"
         "<div id='manifest-url' class='url-box' aria-live='polite'></div>"
+        "<p class='note'>Para mudar a ordem dos idiomas depois, clique em <strong>Configure</strong> no addon dentro do Stremio (ou remova e instale a nova URL, pois o Stremio pode manter a configuração anterior em cache).</p>"
         "<p class='note'>100% stateless — não armazenamos dados pessoais, histórico nem banco de dados.</p>"
         "</main>"
         "<script>"

@@ -139,6 +139,8 @@ Verifique:
 - **Direto pelo link padrão:**
   - Cole `http://127.0.0.1:8000/manifest.json` (local) ou `https://SEU-DOMINIO/manifest.json` (nuvem/TV/Celular — exige HTTPS) em **Addons → + Add Addon** na sua conta Stremio (a instalação sincroniza automaticamente entre PC, TV e Celular).
 
+> **Dica:** para trocar a ordem dos idiomas depois, clique em **Configure** no addon dentro do Stremio e instale a nova URL (caso o Stremio Desktop/TV mantenha o nome/configuração antiga em cache, remova a instalação anterior antes de reinstalar).
+
 ---
 
 ## 3. Uso Offline (CLI e Monitor de Pasta)
