@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from autosub_sync.cloud_addon.provider import (
     SubtitleCandidate,
@@ -39,19 +40,36 @@ _IMDB_ID_RE = re.compile(r"^tt\d{5,12}(?::\d{1,4}:\d{1,4})?$")
 _SUB_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_EXTRA_LEN = 2048
 _MAX_RATE_LIMIT_IPS = 10_000
+MAX_CONFIG_LANGUAGES = 3
+
+SUPPORTED_LANGUAGES: dict[str, str] = {
+    "pob": "Português (Brasil)",
+    "por": "Português (Portugal)",
+    "eng": "English",
+    "spa": "Español",
+    "fre": "Français",
+    "ger": "Deutsch",
+    "ita": "Italiano",
+    "jpn": "日本語 (Japanese)",
+    "kor": "한국어 (Korean)",
+}
 
 MANIFEST: dict[str, Any] = {
     "id": "org.autosubsync.stremio",
     "version": "0.1.0",
     "name": "AutoSub Sync",
     "description": (
-        "Stateless Stremio subtitle addon with fuzzy release matching and "
-        "UTF-8 normalization (paired with local VAD + FFT live sync for MPV)."
+        "Stateless Stremio subtitle addon with language priority, fuzzy release matching, "
+        "and UTF-8 normalization (paired with local VAD + FFT live sync for MPV)."
     ),
     "resources": ["subtitles"],
     "types": ["movie", "series"],
     "idPrefixes": ["tt"],
     "catalogs": [],
+    "behaviorHints": {
+        "configurable": True,
+        "configurationRequired": False,
+    },
 }
 
 
@@ -61,6 +79,23 @@ class AddonConfig:
     signing_secret: str | None = None
     languages: tuple[str, ...] = ("pob", "por", "eng")
     rate_limit_rpm: int = 60
+
+
+def parse_languages_param(langs_param: str) -> tuple[str, ...]:
+    """Validate and deduplicate up to 3 comma-separated ISO 639-2/B language codes."""
+    raw_items = [item.strip().lower() for item in langs_param.split(",") if item.strip()]
+    if not raw_items or len(raw_items) > MAX_CONFIG_LANGUAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Select between 1 and {MAX_CONFIG_LANGUAGES} languages",
+        )
+    deduped: list[str] = []
+    for code in raw_items:
+        if code not in SUPPORTED_LANGUAGES:
+            raise HTTPException(status_code=400, detail="Unsupported language code")
+        if code not in deduped:
+            deduped.append(code)
+    return tuple(deduped)
 
 
 def _parse_extra_path(extra: str | None) -> dict[str, str]:
@@ -77,6 +112,124 @@ def _sign_download(secret: bytes, url_b64: str, offset_ms: float, scale: float, 
     return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:24]
 
 
+def _build_manifest(languages: tuple[str, ...] | None = None) -> dict[str, Any]:
+    data = dict(MANIFEST)
+    if languages:
+        chain = " › ".join(code.upper() for code in languages)
+        data["name"] = f"AutoSub Sync ({chain})"
+        data["description"] = (
+            f"Priority: {chain}. Stateless Stremio subtitle addon with fuzzy release matching "
+            "and UTF-8 normalization."
+        )
+    return data
+
+
+def _render_configure_html(base_url: str, default_langs: tuple[str, ...]) -> str:
+    safe_base = html.escape(base_url.rstrip("/"), quote=True)
+    initial = [c for c in default_langs if c in SUPPORTED_LANGUAGES][:MAX_CONFIG_LANGUAGES]
+    if not initial:
+        initial = ["pob", "eng"]
+
+    def _options(selected: str, *, allow_none: bool) -> str:
+        parts: list[str] = []
+        if allow_none:
+            sel = " selected" if not selected else ""
+            parts.append(f'<option value=""{sel}>Nenhum</option>')
+        for code, label in SUPPORTED_LANGUAGES.items():
+            sel = " selected" if code == selected else ""
+            parts.append(f'<option value="{code}"{sel}>{html.escape(label)} ({code.upper()})</option>')
+        return "".join(parts)
+
+    sel1 = initial[0]
+    sel2 = initial[1] if len(initial) > 1 else ""
+    sel3 = initial[2] if len(initial) > 2 else ""
+
+    return (
+        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='color-scheme' content='light dark'>"
+        "<title>AutoSub Sync — Configurar Addon Stremio</title>"
+        "<style>"
+        ":root{"
+        "--bg:#f8fafc;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#cbd5e1;"
+        "--brand:#6d28d9;--brand-hover:#5b21b6;--brand-text:#ffffff;--code-bg:#f1f5f9;"
+        "color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif"
+        "}"
+        "@media (prefers-color-scheme:dark){:root{"
+        "--bg:#0b1020;--card:#121930;--text:#f1f5f9;--muted:#94a3b8;--border:#263252;"
+        "--brand:#7c3aed;--brand-hover:#8b5cf6;--brand-text:#ffffff;--code-bg:#0f172a"
+        "}}"
+        "*{box-sizing:border-box}"
+        "body{margin:0;min-height:100svh;display:grid;place-items:center;padding:1.25rem;"
+        "background:var(--bg);color:var(--text)}"
+        "main{width:100%;max-width:30rem;background:var(--card);border:1px solid var(--border);"
+        "border-radius:1rem;padding:1.5rem;display:grid;gap:1rem}"
+        "h1{margin:0;font-size:1.45rem;letter-spacing:-.02em}"
+        "p{margin:0;color:var(--muted);line-height:1.5;font-size:.95rem}"
+        ".field{display:grid;gap:.35rem}"
+        "label{font-size:.88rem;font-weight:600}"
+        "select{width:100%;padding:.65rem .75rem;border-radius:.6rem;border:1px solid var(--border);"
+        "background:var(--bg);color:var(--text);font:inherit}"
+        ".actions{display:grid;gap:.6rem;margin-top:.25rem}"
+        ".btn{display:inline-flex;justify-content:center;align-items:center;padding:.8rem 1rem;"
+        "border-radius:.65rem;font:600 .98rem system-ui,sans-serif;text-decoration:none;cursor:pointer;"
+        "border:1px solid transparent}"
+        ".btn-primary{background:var(--brand);color:var(--brand-text)}"
+        ".btn-primary:hover{background:var(--brand-hover)}"
+        ".btn-secondary{background:transparent;color:var(--text);border-color:var(--border)}"
+        ".url-box{background:var(--code-bg);border:1px solid var(--border);border-radius:.6rem;"
+        "padding:.65rem .75rem;font:500 .8rem ui-monospace,monospace;word-break:break-all;color:var(--text)}"
+        ".note{font-size:.82rem;color:var(--muted);text-align:center;margin-top:.25rem}"
+        "</style></head><body>"
+        f"<main data-base='{safe_base}'>"
+        "<div><h1>AutoSub Sync</h1>"
+        "<p>Escolha até 3 idiomas em ordem de prioridade. Se não houver legenda no 1º idioma, o Stremio recebe o próximo na fila, sempre ranqueado por release e em UTF-8.</p></div>"
+        "<div class='field'><label for='lang1'>1º idioma (prioridade máxima)</label>"
+        f"<select id='lang1'>{_options(sel1, allow_none=False)}</select></div>"
+        "<div class='field'><label for='lang2'>2º idioma (fallback opcional)</label>"
+        f"<select id='lang2'>{_options(sel2, allow_none=True)}</select></div>"
+        "<div class='field'><label for='lang3'>3º idioma (fallback opcional)</label>"
+        f"<select id='lang3'>{_options(sel3, allow_none=True)}</select></div>"
+        "<div class='actions'>"
+        "<a id='install-app' class='btn btn-primary' href='#'>Instalar no Stremio</a>"
+        "<a id='install-web' class='btn btn-secondary' href='#' target='_blank' rel='noopener'>Abrir no Stremio Web</a>"
+        "<button id='copy-btn' class='btn btn-secondary' type='button'>Copiar URL do Manifest</button>"
+        "</div>"
+        "<div id='manifest-url' class='url-box' aria-live='polite'></div>"
+        "<p class='note'>100% stateless — não armazenamos dados pessoais, histórico nem banco de dados.</p>"
+        "</main>"
+        "<script>"
+        "(()=>{"
+        "const main=document.querySelector('main');"
+        "const base=(main.dataset.base||window.location.origin).replace(/\\/+$/,'');"
+        "const selects=['lang1','lang2','lang3'].map(id=>document.getElementById(id));"
+        "const appLink=document.getElementById('install-app');"
+        "const webLink=document.getElementById('install-web');"
+        "const copyBtn=document.getElementById('copy-btn');"
+        "const urlBox=document.getElementById('manifest-url');"
+        "let currentUrl='';"
+        "function update(){"
+        "const chosen=[];"
+        "for(const s of selects){if(s.value&&!chosen.includes(s.value))chosen.push(s.value);}"
+        "const path='/'+chosen.join(',')+'/manifest.json';"
+        "currentUrl=base+path;"
+        "const stripped=currentUrl.replace(/^https?:\\/\\//,'');"
+        "appLink.href='stremio://'+stripped;"
+        "webLink.href='https://web.stremio.com/#/addons?addon='+encodeURIComponent(currentUrl);"
+        "urlBox.textContent=currentUrl;"
+        "}"
+        "selects.forEach(s=>s.addEventListener('change',update));"
+        "copyBtn.addEventListener('click',async()=>{"
+        "try{await navigator.clipboard.writeText(currentUrl);copyBtn.textContent='URL copiada!';"
+        "setTimeout(()=>copyBtn.textContent='Copiar URL do Manifest',1800);}"
+        "catch{window.prompt('Copie a URL do manifest:',currentUrl);}"
+        "});"
+        "update();"
+        "})();"
+        "</script></body></html>"
+    )
+
+
 def create_app(
     config: AddonConfig | None = None,
     providers: list[SubtitleProvider] | None = None,
@@ -84,10 +237,10 @@ def create_app(
     cfg = config or AddonConfig(
         public_url=os.getenv("ADDON_PUBLIC_URL"),
         languages=tuple(
-            x.strip()
+            x.strip().lower()
             for x in os.getenv("SUBTITLE_LANGUAGES", "pob,por,eng").split(",")
             if x.strip()
-        ),
+        )[:MAX_CONFIG_LANGUAGES],
         rate_limit_rpm=int(os.getenv("AUTOSUB_RATE_LIMIT_RPM", "60")),
     )
     active_providers = providers if providers is not None else build_configured_providers()
@@ -138,6 +291,20 @@ def create_app(
             return cfg.public_url.rstrip("/")
         return str(request.base_url).rstrip("/")
 
+    def _configure_response(request: Request, langs: tuple[str, ...] | None = None) -> HTMLResponse:
+        # Use configured public URL when set; otherwise let the browser use window.location.origin.
+        page = _render_configure_html(cfg.public_url or "", langs or cfg.languages)
+        return HTMLResponse(
+            content=page,
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+                ),
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     def _build_download_url(
         request: Request,
         candidate: SubtitleCandidate,
@@ -159,25 +326,32 @@ def create_app(
         )
         return f"{_base_url(request)}/download/{candidate.provider}_{safe_sub_id}.{fmt}?{qs}"
 
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/configure", response_class=HTMLResponse)
+    async def configure_default(request: Request) -> HTMLResponse:
+        return _configure_response(request)
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/manifest.json")
     async def manifest() -> dict[str, Any]:
-        return MANIFEST
+        return _build_manifest()
 
     async def _handle_subtitles(
         request: Request,
         media_type: str,
         media_id: str,
         extra: str | None = None,
+        languages: tuple[str, ...] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         if media_type not in ("movie", "series"):
             return {"subtitles": []}
         if not _IMDB_ID_RE.fullmatch(media_id):
             raise HTTPException(status_code=400, detail="Invalid media_id format")
 
+        active_langs = languages or cfg.languages
         params = _parse_extra_path(extra)
         video_hash = params.get("videoHash")
         video_size = int(params["videoSize"]) if params.get("videoSize", "").isdigit() else None
@@ -191,26 +365,28 @@ def create_app(
                 video_hash=video_hash,
                 video_size=video_size,
                 filename=filename,
-                languages=cfg.languages,
+                languages=active_langs,
             )
             candidates.extend(found)
 
         if not candidates:
             return {"subtitles": []}
 
-        lang_rank = {lang: i for i, lang in enumerate(cfg.languages)}
+        lang_rank = {lang: i for i, lang in enumerate(active_langs)}
 
-        ranked: list[tuple[tuple[float, int], dict[str, Any]]] = []
+        ranked: list[tuple[tuple[int, float], dict[str, Any]]] = []
         for cand in candidates:
             if not is_allowed_subtitle_url(cand.url):
                 continue
+            if cand.lang not in lang_rank:
+                continue
             rel_score = score_release_match(filename, cand.release_name or cand.filename)
-            l_rank = lang_rank.get(cand.lang, 99)
+            l_rank = lang_rank[cand.lang]
             # Route through /download to guarantee UTF-8 decoding (Windows-1252/ISO-8859-1 -> UTF-8).
             sub_url = _build_download_url(request, cand)
             ranked.append(
                 (
-                    (-rel_score, l_rank),
+                    (l_rank, -rel_score),
                     {
                         "id": f"match-{cand.provider}-{cand.external_sub_id}",
                         "url": sub_url,
@@ -277,6 +453,46 @@ def create_app(
 
         media_type = "text/vtt; charset=utf-8" if fmt == "vtt" else "text/plain; charset=utf-8"
         return PlainTextResponse(content=output_text, media_type=media_type)
+
+    # Per-user configurable routes (up to 3 prioritized languages encoded in the manifest URL).
+    @app.get("/{langs}/configure", response_class=HTMLResponse)
+    async def configure_with_langs(request: Request, langs: str) -> HTMLResponse:
+        return _configure_response(request, parse_languages_param(langs))
+
+    @app.get("/{langs}/manifest.json")
+    async def manifest_with_langs(langs: str) -> dict[str, Any]:
+        return _build_manifest(parse_languages_param(langs))
+
+    @app.get("/{langs}/subtitles/{media_type}/{media_id}.json")
+    async def subtitles_with_langs_no_extra(
+        request: Request,
+        langs: str,
+        media_type: str,
+        media_id: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return await _handle_subtitles(
+            request,
+            media_type,
+            media_id,
+            extra=None,
+            languages=parse_languages_param(langs),
+        )
+
+    @app.get("/{langs}/subtitles/{media_type}/{media_id}/{extra:path}.json")
+    async def subtitles_with_langs_extra(
+        request: Request,
+        langs: str,
+        media_type: str,
+        media_id: str,
+        extra: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return await _handle_subtitles(
+            request,
+            media_type,
+            media_id,
+            extra=extra,
+            languages=parse_languages_param(langs),
+        )
 
     return app
 

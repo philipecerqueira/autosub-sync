@@ -31,6 +31,14 @@ class _FakeProvider(SubtitleProvider):
                 filename="Movie.2024.1080p.WEB-DL-YTS.srt",
                 release_name="Movie.2024.1080p.WEB-DL-YTS",
             ),
+            SubtitleCandidate(
+                provider=self.name,
+                external_sub_id="303",
+                url="https://subs5.strem.io/en/download/file/303",
+                lang="eng",
+                filename="Movie.2024.720p.WEBRip.srt",
+                release_name="Movie.2024.720p.WEBRip",
+            ),
         ]
 
 
@@ -60,9 +68,10 @@ def test_subtitles_ranking_utf8_download_and_signature_guard() -> None:
     # 1. Route WITHOUT extra works cleanly
     resp_plain = client.get("/subtitles/movie/tt0133093.json")
     assert resp_plain.status_code == 200
-    assert len(resp_plain.json()["subtitles"]) == 2
+    assert len(resp_plain.json()["subtitles"]) == 3
 
-    # 2. Route WITH extra ranks the matching WEB-DL-YTS release ahead of HDCAM
+    # 2. Route WITH extra ranks pob (priority 1) ahead of eng (priority 2),
+    #    and within pob ranks matching WEB-DL-YTS ahead of HDCAM.
     resp_extra = client.get(
         "/subtitles/movie/tt0133093/videoHash=abcdef1234567890&filename=Movie.2024.1080p.WEB-DL-YTS.mkv.json"
     )
@@ -70,6 +79,7 @@ def test_subtitles_ranking_utf8_download_and_signature_guard() -> None:
     subs = resp_extra.json()["subtitles"]
     assert subs[0]["id"] == "match-stremio_opensubtitles-101"
     assert subs[1]["id"] == "match-stremio_opensubtitles-202"
+    assert subs[2]["id"] == "match-stremio_opensubtitles-303"
 
     # 3. Downloading converts CP1252 -> UTF-8 in memory
     sample_cp1252 = (
@@ -88,3 +98,45 @@ def test_subtitles_ranking_utf8_download_and_signature_guard() -> None:
     # 4. Tampered signature is rejected (SSRF protection)
     tampered = download_path.replace("sig=", "sig=deadbeef")
     assert client.get(tampered).status_code == 403
+
+
+def test_configure_page_language_priority_fallback_and_validation() -> None:
+    client = _make_client()
+
+    # Landing and configure pages render with install button and CSP headers
+    for path in ("/", "/configure", "/eng,pob/configure"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert "Instalar no Stremio" in page.text
+        assert "lang1" in page.text and "lang3" in page.text
+        assert "default-src 'none'" in page.headers.get("content-security-policy", "")
+        assert page.headers.get("referrer-policy") == "no-referrer"
+
+    # Custom manifest encodes priority chain (max 3) and marks configurable
+    m = client.get("/eng,pob,spa/manifest.json")
+    assert m.status_code == 200
+    body = m.json()
+    assert body["name"] == "AutoSub Sync (ENG › POB › SPA)"
+    assert body["behaviorHints"]["configurable"] is True
+
+    # Language priority: eng comes first when configured as /eng,pob/...
+    eng_first = client.get(
+        "/eng,pob/subtitles/movie/tt0133093/filename=Movie.2024.1080p.WEB-DL-YTS.mkv.json"
+    )
+    assert eng_first.status_code == 200
+    ids = [s["id"] for s in eng_first.json()["subtitles"]]
+    assert ids == [
+        "match-stremio_opensubtitles-303",
+        "match-stremio_opensubtitles-101",
+        "match-stremio_opensubtitles-202",
+    ]
+
+    # Fallback: spa has no results -> falls back to 2nd priority (pob) and excludes unselected eng
+    fallback = client.get("/spa,pob/subtitles/movie/tt0133093.json")
+    assert fallback.status_code == 200
+    assert [s["lang"] for s in fallback.json()["subtitles"]] == ["pob", "pob"]
+
+    # Validation: >3 languages or unknown/malicious codes are rejected with 400
+    assert client.get("/pob,eng,spa,fre/manifest.json").status_code == 400
+    assert client.get("/xyz/manifest.json").status_code == 400
+    assert client.get("/%3Cscript%3E/configure").status_code == 400

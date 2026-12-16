@@ -132,15 +132,12 @@ Verifique:
 
 ### Instalar no Stremio
 
-- **No mesmo PC (Stremio Desktop):**
-  1. Abra o Stremio → **Addons** → **+ Add Addon**.
-  2. Cole `http://127.0.0.1:8000/manifest.json` e clique em **Install**.
-- **Na TV, Celular ou Stremio Web (HTTPS obrigatório):**
-  1. Publique o container do addon atrás de HTTPS no provedor de sua preferência (veja a seção de Deploy abaixo) ou use um túnel temporário (ex.: `cloudflared tunnel --url http://localhost:8000`).
-  2. Informe `ADDON_PUBLIC_URL=https://SEU-DOMINIO` (ou `--public-url`).
-  3. Instale `https://SEU-DOMINIO/manifest.json` na sua conta Stremio — a instalação sincroniza automaticamente entre PC, TV e Celular.
-
-> Para priorizar legendas em inglês antes de português, configure `SUBTITLE_LANGUAGES=eng,pob,por` no ambiente.
+- **Pela tela de configuração (recomendado — escolha até 3 idiomas em ordem de prioridade):**
+  1. Abra `http://127.0.0.1:8000` (local) ou `https://SEU-DOMINIO` (nuvem) no navegador.
+  2. Selecione até **3 idiomas** em ordem de prioridade (se não houver legenda no 1º, entra o 2º, depois o 3º).
+  3. Clique em **Instalar no Stremio** (ou **Abrir no Stremio Web** / **Copiar URL do Manifest**).
+- **Direto pelo link padrão:**
+  - Cole `http://127.0.0.1:8000/manifest.json` (local) ou `https://SEU-DOMINIO/manifest.json` (nuvem/TV/Celular — exige HTTPS) em **Addons → + Add Addon** na sua conta Stremio (a instalação sincroniza automaticamente entre PC, TV e Celular).
 
 ---
 
